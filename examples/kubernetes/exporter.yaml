@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: badili-exporter
+  namespace: badili
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: badili-exporter}
+  template:
+    metadata:
+      labels: {app: badili-exporter}
+    spec:
+      containers:
+        - name: badili
+          image: badili:latest # replace with your registry image
+          args: ["-target=exporter"]
+          envFrom:
+            - configMapRef: {name: badili}
+            - secretRef: {name: badili-otlp}
+          env:
+            - {name: BADILI_EXPORTER_BIND_ADDRESS, value: 0.0.0.0}
+          ports:
+            - {name: grpc, containerPort: 50051}
+          readinessProbe:
+            tcpSocket: {port: grpc}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: badili-exporter
+  namespace: badili
+spec:
+  selector: {app: badili-exporter}
+  ports:
+    - {name: grpc, port: 50051, targetPort: grpc}

@@ -1,14 +1,15 @@
 // Copyright 2026 Tomasz Sobczak <ictslabs@gmail.com>
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 package grpcapi
 
 import (
-	"context"
 	"io"
 	"log/slog"
 
 	"github.com/tomsobpl/badili/api/gelfapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type MessageServerImplementation struct {
@@ -30,18 +31,24 @@ func (s *MessageServerImplementation) StreamMessageBatch(stream gelfapi.MessageS
 		}
 
 		if err != nil {
+			if status.Code(err) == codes.Canceled {
+				slog.Debug("message stream canceled", "totalMessagesReceived", totalMessagesReceived)
+				return err
+			}
+
 			slog.Error("error receiving from stream", "err", err)
-			slog.Error("context", "err", context.Cause(context.Background()))
 			return err
 		}
 
 		for _, m := range messageBatch.Messages {
 			slog.Info("received message", "message", m)
-			s.MessagesChan <- m
+			select {
+			case s.MessagesChan <- m:
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
 		}
 
 		totalMessagesReceived += int64(len(messageBatch.Messages))
 	}
-
-	return nil
 }

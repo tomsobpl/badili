@@ -1,0 +1,53 @@
+# Processors keep partial messages in memory and join the ring on startup, so they
+# can be scaled freely. A stopping processor leaves the ring, waits ring.leave_delay,
+# then drains; messages straddling that change are lost (see docs/ring.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: badili-processor
+  namespace: badili
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: badili-processor}
+  template:
+    metadata:
+      labels:
+        app: badili-processor
+        badili.dev/gossip: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: badili
+          image: badili:latest # replace with your registry image
+          args: ["-target=processor"]
+          envFrom:
+            - configMapRef: {name: badili}
+          env:
+            - {name: BADILI_PROCESSOR_BIND_ADDRESS, value: 0.0.0.0}
+            # the address other pods dial; the pod IP is not known to Badili inside the container
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: BADILI_RING_INSTANCE_ADDR, value: "$(POD_IP):50052"}
+            - name: BADILI_RING_INSTANCE_ID
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: BADILI_RING_MEMBERLIST_ADVERTISE_ADDR, value: "$(POD_IP)"}
+          ports:
+            - {name: grpc, containerPort: 50052}
+            - {name: gossip-tcp, containerPort: 7946, protocol: TCP}
+            - {name: gossip-udp, containerPort: 7946, protocol: UDP}
+          readinessProbe:
+            tcpSocket: {port: grpc}
+          resources:
+            requests: {cpu: 200m, memory: 256Mi}
+---
+# Keeps at least two processors up during node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: badili-processor
+  namespace: badili
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: badili-processor}

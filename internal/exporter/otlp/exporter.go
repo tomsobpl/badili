@@ -1,137 +1,127 @@
 // Copyright 2026 Tomasz Sobczak <ictslabs@gmail.com>
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 package otlp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/grafana/dskit/services"
 	"github.com/tomsobpl/badili/api/gelfapi/v1"
+	"github.com/tomsobpl/badili/internal/config"
 	"github.com/tomsobpl/badili/internal/grpcapi"
 	"github.com/tomsobpl/badili/internal/telemetry"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
-	"google.golang.org/grpc"
 )
 
-func StartExporterSupervisor(ctx context.Context, port int, wg *sync.WaitGroup) {
-	defer wg.Done()
+const (
+	messageQueueSize     = 1024
+	serverShutdownGrace  = 5 * time.Second
+	providerFlushTimeout = 10 * time.Second
+)
 
-	messagesChan := make(chan *gelfapi.Message, 1024)
+// Exporter is a dskit service that receives messages over gRPC and emits them as OTLP log records.
+type Exporter struct {
+	services.Service
 
-	loggerProvider, _ := telemetry.CreateRawOtlpProvider(ctx)
-
-	defer func(ctx context.Context, loggerProvider *sdklog.LoggerProvider) {
-		slog.InfoContext(ctx, "shutting down logger provider")
-		if err := loggerProvider.Shutdown(context.Background()); err != nil {
-			slog.ErrorContext(ctx, "failed to shutdown logger provider", "err", err)
-		}
-	}(ctx, loggerProvider)
-
-	//// Get a logger. The name/version here are for the "Scope",
-	//// but if you want it truly raw, keep these strings empty.
-	//logger := lp.Logger("grpcapi-transformer")
-	//// Create your record (as we did in the previous step)
-	//record := log.Record{}
-	//record.SetBody(log.StringValue("Your GELF Short Message"))
-	//record.AddAttributes(
-	//	log.String("host", "my-server-01"),
-	//	log.Int("level", 3),
-	//)
-	//
-	//// Emit!
-	//// Because we used resource.Empty(), the final JSON/Export
-	//// will ONLY contain the Body and these two Attributes.
-	//logger.Emit(record)
-
-	var workersWaitGroup sync.WaitGroup
-
-	// start exporter workers
-	for i := 0; i < 5; i++ {
-		workersWaitGroup.Add(1)
-		go StartWorkerSupervisor(ctx, i, messagesChan, loggerProvider, &workersWaitGroup)
-	}
-
-	for {
-		slog.InfoContext(ctx, "starting exporter", "port", port)
-
-		err := runExporter(ctx, port, messagesChan)
-
-		if err == nil {
-			break
-		}
-
-		slog.WarnContext(ctx, "exporter failed, restarting in 5s ...", "port", port, "err", err)
-		time.Sleep(5 * time.Second)
-	}
-
-	close(messagesChan)     // tell workers no more data is coming
-	workersWaitGroup.Wait() // wait for workers to finish the queue
+	cfg      config.ExporterConfig
+	lis      net.Listener
+	provider *sdklog.LoggerProvider
+	messages chan *gelfapi.Message
 }
 
-func runExporter(ctx context.Context, port int, messages chan<- *gelfapi.Message) (err error) {
-	defer func(ctx context.Context, port int, err error) {
-		if r := recover(); r != nil {
-			slog.ErrorContext(ctx, "recovered otlp exporter from panic", "port", port, "recover", r)
-			err = errors.New(r.(string))
-		}
-	}(ctx, port, err)
+func New(cfg config.ExporterConfig) *Exporter {
+	e := &Exporter{
+		cfg:      cfg,
+		messages: make(chan *gelfapi.Message, messageQueueSize),
+	}
+	e.Service = services.NewBasicService(e.starting, e.running, e.stopping).WithName("exporter")
 
-	// Resolve local TCP address
-	addr, err := net.ResolveTCPAddr("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	return e
+}
+
+// starting creates the OTLP pipeline and binds the gRPC port, so bad configuration fails fast.
+func (e *Exporter) starting(ctx context.Context) error {
+	provider, err := telemetry.CreateRawOtlpProvider(ctx, e.cfg.OTLP)
 	if err != nil {
-		slog.ErrorContext(ctx, "local grpcapi exporter ResolveTcpAddr error", "err", err)
-		return err
+		return fmt.Errorf("exporter: create OTLP logger provider: %w", err)
 	}
 
-	// Create TCP listener
-	listener, err := net.Listen("tcp", addr.String())
-	//listener, err := net.Listen("unix", "/tmp/badili.exporter.sock")
+	addr := net.JoinHostPort(e.cfg.BindAddress, strconv.Itoa(e.cfg.Port))
+
+	lis, err := net.Listen("tcp", addr)
 	if err != nil {
-		slog.ErrorContext(ctx, "local grpcapi exporter Listen error", "err", err)
-		return err
+		_ = provider.Shutdown(ctx)
+		return fmt.Errorf("exporter: listen on %s: %w", addr, err)
 	}
 
-	//defer os.Remove("/tmp/badili.exporter.sock")
+	e.provider = provider
+	e.lis = lis
+	slog.InfoContext(ctx, "exporter started", "addr", lis.Addr().String(), "otlp_endpoint", e.cfg.OTLP.Endpoint)
 
-	// Ensure TCP listener is closed on exit
-	//defer func(listener net.Listener) {
-	//	err := listener.Close()
-	//	if err != nil {
-	//		slog.ErrorContext(ctx, "local grpcapi exporter Close error", "err", err)
-	//	}
-	//}(listener)
+	return nil
+}
 
-	slog.InfoContext(ctx, "local grpcapi exporter started", "port", port)
+// running serves gRPC until the service context is cancelled, then drains queued messages.
+func (e *Exporter) running(ctx context.Context) error {
+	var workers sync.WaitGroup
 
-	// Initialize gRPC server
-	server := grpc.NewServer(
-		grpc.MaxRecvMsgSize(1024*1024*8), // 8MB limit
-		grpc.MaxSendMsgSize(1024*1024*8), // 8MB limit
-	)
+	for i := 0; i < max(e.cfg.WorkersCount, 1); i++ {
+		workers.Add(1)
+		go StartWorkerSupervisor(ctx, i, e.messages, e.provider, &workers)
+	}
 
-	// Register exporter grpcapi implementation
-	gelfapi.RegisterMessageServiceServer(server, &grpcapi.MessageServerImplementation{MessagesChan: messages})
+	srv := grpcapi.NewServer()
+	gelfapi.RegisterMessageServiceServer(srv, &grpcapi.MessageServerImplementation{MessagesChan: e.messages})
 
-	go func(ctx context.Context, server *grpc.Server, listener net.Listener, err error) {
-		slog.InfoContext(ctx, "starting listening for grpcapi streams", "port", port)
-		if e := server.Serve(listener); err != nil {
-			slog.ErrorContext(ctx, "local grpc exporter Serve error", "err", e)
-			err = e
-		}
-	}(ctx, server, listener, err)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(e.lis) }()
 
-	cancel := <-ctx.Done()
-	slog.InfoContext(ctx, "received interrupt, shutting down", "cancel", cancel, "port", port)
+	var failure error
 
-	slog.InfoContext(ctx, "shutting down grpcapi exporter", "port", port)
-	server.GracefulStop()
-	slog.InfoContext(ctx, "local grpcapi exporter stopped", "port", port)
+	select {
+	case <-ctx.Done():
+		slog.InfoContext(ctx, "exporter stopping")
+	case failure = <-serveErr:
+	}
+
+	// WaitForHandlers guarantees no handler is writing to the channel once this returns
+	grpcapi.StopServer(srv, serverShutdownGrace)
+
+	close(e.messages) // tell workers no more data is coming
+	workers.Wait()    // wait for workers to finish the queue
+
+	if failure != nil {
+		return fmt.Errorf("exporter: serve: %w", failure)
+	}
+
+	return nil
+}
+
+// stopping flushes buffered log records to the collector.
+func (e *Exporter) stopping(_ error) error {
+	if e.lis != nil {
+		_ = e.lis.Close()
+	}
+
+	if e.provider == nil {
+		return nil
+	}
+
+	slog.Info("shutting down logger provider")
+
+	ctx, cancel := context.WithTimeout(context.Background(), providerFlushTimeout)
+	defer cancel()
+
+	if err := e.provider.Shutdown(ctx); err != nil {
+		return fmt.Errorf("exporter: shutdown logger provider: %w", err)
+	}
 
 	return nil
 }

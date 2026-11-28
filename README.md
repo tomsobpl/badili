@@ -64,3 +64,7 @@ searchable and structured.
 | `_user_id`      | `attributes["app.extra.user_id"]`    | All custom `_` fields are stripped of the underscore and added as attributes |
 
 ## Contributing
+
+## Documentation
+
+Deployment modes, the processor ring and the full configuration reference are in [`docs/`](docs/README.md). Runnable examples are in [`examples/`](examples).

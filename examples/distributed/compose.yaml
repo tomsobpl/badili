@@ -1,0 +1,63 @@
+# One image, one component per container, processors scaled independently.
+#
+#   docker compose up --build --scale processor=3
+#
+# Listeners find processors through the ring (memberlist gossip). Every pod that
+# takes part in the ring joins via the DNS name "processor", which resolves to all
+# processor replicas ("dns+" makes Badili use every A record, not just the first).
+#
+# Telemetry goes to a local OpenTelemetry Collector that prints what it receives.
+# To use a real backend, point BADILI_EXPORTER_OTLP_* at it (see examples/all-in-one).
+
+x-badili: &badili
+  build:
+    context: ../../
+  image: badili:latest
+
+x-ring: &ring
+  BADILI_RING_STORE: memberlist
+  BADILI_RING_MEMBERLIST_JOIN_MEMBERS: dns+processor:7946
+  BADILI_RING_HEARTBEAT_PERIOD: 2s
+  BADILI_RING_HEARTBEAT_TIMEOUT: 6s
+
+services:
+  exporter:
+    <<: *badili
+    command: ["-target=exporter"]
+    environment:
+      BADILI_EXPORTER_BIND_ADDRESS: 0.0.0.0
+      BADILI_EXPORTER_OTLP_ENDPOINT: collector:4317
+      BADILI_EXPORTER_OTLP_INSECURE: "true"
+    depends_on:
+      - collector
+
+  processor:
+    <<: *badili
+    command: ["-target=processor"]
+    environment:
+      <<: *ring
+      BADILI_PROCESSOR_BIND_ADDRESS: 0.0.0.0
+      BADILI_PROCESSOR_EXPORTER_ADDRESS: exporter:50051
+    depends_on:
+      - exporter
+    # scaled with --scale processor=N; no published ports, only the listener talks to it
+    deploy:
+      replicas: 2
+
+  listener:
+    <<: *badili
+    command: ["-target=listener"]
+    environment:
+      <<: *ring
+      BADILI_LISTENER_UPSTREAM_ADDRESS: exporter:50051
+    depends_on:
+      - exporter
+      - processor
+    ports:
+      - "12201:12201/udp"
+
+  collector:
+    image: otel/opentelemetry-collector:0.120.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector.yaml:/etc/otelcol/config.yaml:ro

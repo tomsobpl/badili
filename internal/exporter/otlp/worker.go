@@ -1,5 +1,5 @@
 // Copyright 2026 Tomasz Sobczak <ictslabs@gmail.com>
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 package otlp
 
@@ -13,6 +13,7 @@ import (
 
 	"github.com/tomsobpl/badili/api/gelfapi/v1"
 	"github.com/tomsobpl/badili/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	semconv "go.opentelemetry.io/otel/semconv/v1.39.0"
@@ -53,24 +54,24 @@ func runWorker(ctx context.Context, id int, messages <-chan *gelfapi.Message, lo
 		nanoseconds := int64((m.Timestamp - float64(seconds)) * 1e9)
 
 		record := otellog.Record{}
-		record.SetBody(otellog.StringValue(m.ShortMessage))
+		record.SetBody(attribute.StringValue(m.ShortMessage))
 		record.SetSeverity(telemetry.OtelSeverityFromGelfLevel(m.Level))
 		record.SetSeverityText(record.Severity().String())
 		record.SetTimestamp(time.Unix(seconds, nanoseconds))
 
-		attrs := []otellog.KeyValue{
-			otellog.String("gelf.version", m.Version),
-			otellog.String(string(semconv.HostNameKey), m.Host),
+		attrs := []attribute.KeyValue{
+			attribute.String("gelf.version", m.Version),
+			attribute.String(string(semconv.HostNameKey), m.Host),
 		}
 
 		if m.FullMessage != "" {
-			attrs = append(attrs, otellog.String(string(semconv.ExceptionMessageKey), m.FullMessage))
+			attrs = append(attrs, attribute.String(string(semconv.ExceptionMessageKey), m.FullMessage))
 		}
 
 		if m.Extras != nil {
 			for key, value := range m.Extras.Fields {
-				attrs = append(attrs, otellog.KeyValue{
-					Key:   fmt.Sprintf("app.extra.%s", strings.TrimPrefix(key, "_")),
+				attrs = append(attrs, attribute.KeyValue{
+					Key:   attribute.Key(strings.TrimPrefix(key, "_")),
 					Value: protoValueToOtelValue(value),
 				})
 			}
@@ -85,27 +86,27 @@ func runWorker(ctx context.Context, id int, messages <-chan *gelfapi.Message, lo
 	return nil
 }
 
-func protoValueToOtelValue(v *structpb.Value) otellog.Value {
+func protoValueToOtelValue(v *structpb.Value) attribute.Value {
 	switch x := v.Kind.(type) {
 	case *structpb.Value_StringValue:
-		return otellog.StringValue(x.StringValue)
+		return attribute.StringValue(x.StringValue)
 	case *structpb.Value_NumberValue:
-		return otellog.Float64Value(x.NumberValue)
+		return attribute.Float64Value(x.NumberValue)
 	case *structpb.Value_BoolValue:
-		return otellog.BoolValue(x.BoolValue)
+		return attribute.BoolValue(x.BoolValue)
 	case *structpb.Value_ListValue:
-		var vals []otellog.Value
+		var vals []attribute.Value
 		for _, item := range x.ListValue.Values {
 			vals = append(vals, protoValueToOtelValue(item))
 		}
-		return otellog.SliceValue(vals...)
+		return attribute.SliceValue(vals...)
 	case *structpb.Value_StructValue:
-		var kvs []otellog.KeyValue
+		var kvs []attribute.KeyValue
 		for k, v := range x.StructValue.Fields {
-			kvs = append(kvs, otellog.KeyValue{Key: k, Value: protoValueToOtelValue(v)})
+			kvs = append(kvs, attribute.KeyValue{Key: attribute.Key(k), Value: protoValueToOtelValue(v)})
 		}
-		return otellog.MapValue(kvs...)
+		return attribute.MapValue(kvs...)
 	default:
-		return otellog.Empty("_").Value
+		return attribute.Value{}
 	}
 }

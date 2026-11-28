@@ -1,0 +1,19 @@
+# Headless service used only for discovery: DNS returns the IP of every listener and
+# processor pod. publishNotReadyAddresses lets a new pod find peers before it is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: badili-gossip
+  namespace: badili
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    badili.dev/gossip: "true"
+  ports:
+    - name: gossip-tcp
+      port: 7946
+      protocol: TCP
+    - name: gossip-udp
+      port: 7946
+      protocol: UDP

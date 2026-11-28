@@ -1,0 +1,26 @@
+# Settings shared by every Badili pod. Env vars map to config keys:
+# BADILI_ + key path in upper case, dots as underscores (ring.memberlist.bind_port -> BADILI_RING_MEMBERLIST_BIND_PORT).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: badili
+  namespace: badili
+data:
+  BADILI_RING_STORE: memberlist
+  # Headless service below; dns+ makes Badili join every pod it resolves to.
+  BADILI_RING_MEMBERLIST_JOIN_MEMBERS: dns+badili-gossip.badili.svc.cluster.local:7946
+  # Exporter address for the processors and for complete messages sent by listeners.
+  BADILI_PROCESSOR_EXPORTER_ADDRESS: badili-exporter.badili.svc.cluster.local:50051
+  BADILI_LISTENER_UPSTREAM_ADDRESS: badili-exporter.badili.svc.cluster.local:50051
+  BADILI_EXPORTER_OTLP_ENDPOINT: otel-collector.observability.svc.cluster.local:4317
+  BADILI_EXPORTER_OTLP_INSECURE: "true"
+---
+# Credentials for the OTLP backend, e.g. an Uptrace DSN. Replace before applying.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: badili-otlp
+  namespace: badili
+type: Opaque
+stringData:
+  BADILI_EXPORTER_OTLP_HEADERS: ""

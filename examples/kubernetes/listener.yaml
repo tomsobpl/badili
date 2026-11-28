@@ -1,0 +1,46 @@
+# Listeners are stateless: chunks of one message may arrive at different listeners,
+# each routes them by message id to the same processor.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: badili-listener
+  namespace: badili
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: badili-listener}
+  template:
+    metadata:
+      labels:
+        app: badili-listener
+        badili.dev/gossip: "true"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: badili
+          image: badili:latest # replace with your registry image
+          args: ["-target=listener"]
+          envFrom:
+            - configMapRef: {name: badili}
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: BADILI_RING_MEMBERLIST_ADVERTISE_ADDR, value: "$(POD_IP)"}
+          ports:
+            - {name: gelf, containerPort: 12201, protocol: UDP}
+            - {name: gossip-tcp, containerPort: 7946, protocol: TCP}
+            - {name: gossip-udp, containerPort: 7946, protocol: UDP}
+          resources:
+            requests: {cpu: 200m, memory: 128Mi}
+---
+# GELF over UDP needs a UDP-capable load balancer. Change the type to fit your cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: badili-gelf
+  namespace: badili
+spec:
+  type: LoadBalancer
+  selector: {app: badili-listener}
+  ports:
+    - {name: gelf, port: 12201, targetPort: gelf, protocol: UDP}

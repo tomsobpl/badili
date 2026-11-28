@@ -3,6 +3,11 @@ services:
     build:
       context: ../../
     container_name: badili
+    environment:
+      - BADILI_TARGET=all
+      - BADILI_EXPORTER_OTLP_ENDPOINT=uptrace:4317
+      - BADILI_EXPORTER_OTLP_INSECURE=true
+      - BADILI_EXPORTER_OTLP_HEADERS=uptrace-dsn=http://badili_secret@localhost:14318?grpc=14317
 
   gelf_producer:
     build:
